@@ -1,77 +1,125 @@
 # -*- coding: utf-8 -*-
 """
-识别图像的类，为了快速进行多次识别可以调用此类下面的方法：
-R = Recognizer(image_height, image_width, max_captcha)
-for i in range(10):
-    r_img = Image.open(str(i) + ".jpg")
-    t = R.rec_image(r_img)
-简单的图片每张基本上可以达到毫秒级的识别速度
+识别图像的类，基于 TensorFlow 2.x 重构。
+移除 Session 和 Graph，使用 Eager Execution。
 """
 import tensorflow as tf
 import numpy as np
 from PIL import Image
+import os
 from cnnlib.network import CNN
 import json
 
 
 class Recognizer(CNN):
     def __init__(self, image_height, image_width, max_captcha, char_set, model_save_dir):
-        # 初始化变量
+        # 初始化父类 CNN
         super(Recognizer, self).__init__(image_height, image_width, max_captcha, char_set, model_save_dir)
 
-        # 新建图和会话
-        self.g = tf.Graph()
-        self.sess = tf.Session(graph=self.g)
-        # 使用指定的图和会话
-        with self.g.as_default():
-            # 迭代循环前，写出所有用到的张量的计算表达式，如果写在循环中，会发生内存泄漏，拖慢识别的速度
-            # tf初始化占位符
-            self.X = tf.placeholder(tf.float32, [None, self.image_height * self.image_width])  # 特征向量
-            self.Y = tf.placeholder(tf.float32, [None, self.max_captcha * self.char_set_len])  # 标签
-            self.keep_prob = tf.placeholder(tf.float32)  # dropout值
-            # 加载网络和模型参数
-            self.y_predict = self.model()
-            self.predict = tf.argmax(tf.reshape(self.y_predict, [-1, self.max_captcha, self.char_set_len]), 2)
-            saver = tf.train.Saver()
-            with self.sess.as_default() as sess:
-                saver.restore(sess, self.model_save_dir)
+        # 构建模型结构 (Build input shape)
+        # 这一步是必须的，因为子类化模型需要先运行一次或显式 build 才能加载权重
+        self.build(input_shape=(None, image_height * image_width))
 
-    # def __del__(self):
-    #     self.sess.close()
-    #     print("session close")
+        # 加载最新的权重
+        self.load_latest_weights()
+
+    def load_latest_weights(self):
+        """加载最新的检查点权重"""
+        checkpoint_dir = self.model_save_dir
+        # 检查目录下是否有权重文件
+        if not os.path.exists(checkpoint_dir):
+            print(f"警告: 模型目录 {checkpoint_dir} 不存在")
+            return
+
+        # 尝试查找最新的 .h5 或 .tf 权重文件
+        files = os.listdir(checkpoint_dir)
+        weights_files = [f for f in files if f.endswith('.h5') or f.endswith('.tf')]
+
+        if not weights_files:
+            # 如果没有直接的权重文件，尝试使用 checkpoint 管理器
+            latest = tf.train.latest_checkpoint(checkpoint_dir)
+            if latest:
+                print(f"加载 Checkpoint: {latest}")
+                self.load_weights(latest)
+            else:
+                print("警告: 未找到任何模型权重文件")
+        else:
+            # 简单的逻辑：按修改时间排序找到最新的权重文件
+            # 如果你的 train_model.py 保存格式是 "model_epoch_acc.weights.h5"，这里会自动加载最新的
+            weights_files.sort(key=lambda x: os.path.getmtime(os.path.join(checkpoint_dir, x)))
+            latest_file = os.path.join(checkpoint_dir, weights_files[-1])
+            print(f"加载权重文件: {latest_file}")
+            try:
+                self.load_weights(latest_file)
+            except Exception as e:
+                print(f"加载权重失败: {e}")
 
     def rec_image(self, img):
-        # 读取图片
+        """
+        识别单张图片
+        :param img: PIL Image 对象
+        :return: 识别结果字符串
+        """
+        # 1. 预处理图片
         img_array = np.array(img)
-        test_image = self.convert2gray(img_array)
-        test_image = test_image.flatten() / 255
-        # 使用指定的图和会话
-        with self.g.as_default():
-            with self.sess.as_default() as sess:
-                text_list = sess.run(self.predict, feed_dict={self.X: [test_image], self.keep_prob: 1.})
+        gray_image = self.convert2gray(img_array)
 
-        # 获取结果
-        predict_text = text_list[0].tolist()
-        p_text = ""
-        for p in predict_text:
-            p_text += str(self.char_set[p])
+        # 归一化并展平
+        test_image = gray_image.flatten() / 255.0
 
-        # 返回识别结果
-        return p_text
+        # 增加 Batch 维度 [1, height*width]
+        test_image = np.expand_dims(test_image, axis=0)
+
+        # 2. 推理
+        # training=False 确保 Dropout 不生效
+        y_predict = self.call(test_image, training=False)
+
+        # 3. 解码结果
+        # 将输出 reshape 为 [batch, max_captcha, char_set_len]
+        y_predict = tf.reshape(y_predict, [-1, self.max_captcha, self.char_set_len])
+
+        # 取最大值的索引 [batch, max_captcha]
+        predictions = tf.argmax(y_predict, axis=2).numpy()
+
+        # 转换为字符
+        predict_text = ""
+        for p in predictions[0]:
+            predict_text += str(self.char_set[p])
+
+        return predict_text
 
 
 def main():
-    with open("conf/sample_config.json", "r", encoding="utf-8") as f:
-        sample_conf = json.load(f)
+    # 测试代码
+    try:
+        with open("conf/sample_config.json", "r", encoding="utf-8") as f:
+            sample_conf = json.load(f)
+    except FileNotFoundError:
+        print("配置文件 conf/sample_config.json 未找到")
+        return
+
     image_height = sample_conf["image_height"]
     image_width = sample_conf["image_width"]
     max_captcha = sample_conf["max_captcha"]
     char_set = sample_conf["char_set"]
     model_save_dir = sample_conf["model_save_dir"]
-    R = Recognizer(image_height, image_width, max_captcha, char_set, model_save_dir)
-    r_img = Image.open("./sample/test/2b3n_6915e26c67a52bc0e4e13d216eb62b37.jpg")
-    t = R.rec_image(r_img)
-    print(t)
+
+    # 初始化识别器
+    r = Recognizer(image_height, image_width, max_captcha, char_set, model_save_dir)
+
+    # 尝试读取一个测试文件
+    import glob
+    test_images = glob.glob(sample_conf["test_image_dir"] + "*.jpg") + glob.glob(
+        sample_conf["test_image_dir"] + "*.png")
+
+    if test_images:
+        test_img_path = test_images[0]
+        print(f"正在测试图片: {test_img_path}")
+        img = Image.open(test_img_path)
+        text = r.rec_image(img)
+        print(f"识别结果: {text}")
+    else:
+        print("测试目录下没有找到图片")
 
 
 if __name__ == '__main__':

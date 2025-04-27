@@ -1,257 +1,195 @@
 # -*- coding: utf-8 -*-
 import json
-
 import tensorflow as tf
 import numpy as np
-import matplotlib.pyplot as plt
-import time
-import random
 import os
-from cnnlib.network import CNN  # 假设这是迁移后的CNN类
+import random
+import time
 from PIL import Image
-
-class TrainError(Exception):
-    pass
+from cnnlib.network import CNN
 
 
 class TrainModel(CNN):
     def __init__(self, train_img_path, verify_img_path, char_set, model_save_dir, cycle_stop, acc_stop, cycle_save,
                  image_suffix, train_batch_size, test_batch_size, verify=False):
-        # 训练相关参数
+        # 参数初始化
         self.cycle_stop = cycle_stop
         self.acc_stop = acc_stop
         self.cycle_save = cycle_save
         self.train_batch_size = train_batch_size
         self.test_batch_size = test_batch_size
         self.image_suffix = image_suffix
-        self.model_save_dir = model_save_dir
-        char_set = [str(i) for i in char_set]
 
-        # 处理训练集
+        # 确保模型保存目录存在
+        if not os.path.exists(model_save_dir):
+            os.makedirs(model_save_dir)
+
+        # 读取图片列表
         self.train_img_path = train_img_path
         self.train_images_list = os.listdir(train_img_path)
-        if verify:
-            self.confirm_image_suffix()
-        random.seed(int(time.time()))
-        random.shuffle(self.train_images_list)
 
-        # 处理验证集
+        # 简单校验
+        if not self.train_images_list:
+            raise Exception(f"训练集目录 {train_img_path} 为空！")
+
         self.verify_img_path = verify_img_path
         self.verify_images_list = os.listdir(verify_img_path)
 
-        # 获取图片基本信息
-        label, captcha_array = self.gen_captcha_text_image(train_img_path, self.train_images_list[0])
-        if len(captcha_array.shape) == 3:
-            image_height, image_width, _ = captcha_array.shape
-        else:
-            image_height, image_width = captcha_array.shape
+        # 动态获取图片尺寸 (通过读取第一张图)
+        first_img_path = os.path.join(train_img_path, self.train_images_list[0])
+        try:
+            img = Image.open(first_img_path)
+            image_width, image_height = img.size
+        except Exception as e:
+            print(f"无法读取第一张训练图片以获取尺寸: {e}")
+            raise
 
         # 初始化父类
-        super().__init__(image_height, image_width, len(label), char_set, model_save_dir)
+        super(TrainModel, self).__init__(image_height, image_width, len(char_set), char_set, model_save_dir)
 
-        # 打印信息
-        print(f"\n{'=' * 30} 训练参数 {'=' * 30}")
-        print(f"图片尺寸: {image_height}x{image_width}")
-        print(f"验证码长度: {self.max_captcha}")
-        print(f"字符类别数: {self.char_set_len}")
-        print(f"训练集路径: {train_img_path}")
-        print(f"验证集路径: {verify_img_path}\n")
+        # Build 模型以初始化权重
+        self.build(input_shape=(None, image_height * image_width))
 
-    @staticmethod
-    def gen_captcha_text_image(img_path, img_name):
-        """获取图片和标签"""
+        print(f"\n{'=' * 20} 训练配置 {'=' * 20}")
+        print(f"图片尺寸: {image_width}x{image_height}")
+        print(f"训练集数量: {len(self.train_images_list)}")
+        print(f"验证集数量: {len(self.verify_images_list)}")
+        print(f"字符集长度: {self.char_set_len}")
+        print(f"保存路径: {model_save_dir}\n")
+
+    def gen_captcha_text_image(self, img_path, img_name):
+        """获取图片数据和标签"""
+        # 文件名格式: label_timestamp.png 或 label.png
         label = img_name.split("_")[0]
         img_file = os.path.join(img_path, img_name)
-        captcha_image = Image.open(img_file)
-        return label, np.array(captcha_image)
+        try:
+            img = Image.open(img_file)
+            img_array = np.array(img)
+            return label, img_array
+        except Exception as e:
+            print(f"读取图片失败: {img_file}, {e}")
+            return None, None
 
-    def get_batch(self, size=128):
-        """生成训练批次数据"""
-        batch_x = np.zeros([size, self.image_height * self.image_width])
-        batch_y = np.zeros([size, self.max_captcha * self.char_set_len])
+    def get_batch(self, size=128, is_training=True):
+        """生成批次数据"""
+        batch_x = []
+        batch_y = []
 
-        selected_images = random.sample(self.train_images_list, size)
-        for i, img_name in enumerate(selected_images):
-            label, image_array = self.gen_captcha_text_image(self.train_img_path, img_name)
-            image_array = self.convert2gray(image_array)
-            batch_x[i, :] = image_array.flatten() / 255
-            batch_y[i, :] = self.text2vec(label)
-        return batch_x, batch_y
+        source_list = self.train_images_list if is_training else self.verify_images_list
+        source_path = self.train_img_path if is_training else self.verify_img_path
 
-    def get_verify_batch(self, size=100):
-        """生成验证批次数据"""
-        batch_x = np.zeros([size, self.image_height * self.image_width])
-        batch_y = np.zeros([size, self.max_captcha * self.char_set_len])
+        # 随机采样
+        selected_imgs = random.sample(source_list, min(size, len(source_list)))
 
-        selected_images = random.sample(self.verify_images_list, size)
-        for i, img_name in enumerate(selected_images):
-            label, image_array = self.gen_captcha_text_image(self.verify_img_path, img_name)
-            image_array = self.convert2gray(image_array)
-            batch_x[i, :] = image_array.flatten() / 255
-            batch_y[i, :] = self.text2vec(label)
-        return batch_x, batch_y
+        for img_name in selected_imgs:
+            label, img_array = self.gen_captcha_text_image(source_path, img_name)
+            if img_array is None:
+                continue
 
-    def confirm_image_suffix(self):
-        """校验图片格式"""
-        print("开始校验图片格式...")
-        for img_name in self.train_images_list:
-            if not img_name.endswith(self.image_suffix):
-                raise TrainError(f'文件 [{img_name}] 格式不匹配，要求格式 [{self.image_suffix}]')
-        print("所有图片格式校验通过")
+            # 转灰度
+            gray_img = self.convert2gray(img_array)
+            # 归一化并展平
+            batch_x.append(gray_img.flatten() / 255.0)
+            # 标签转向量
+            batch_y.append(self.text2vec(label))
+
+        return np.array(batch_x), np.array(batch_y)
 
     def train_cnn(self):
-        """训练模型"""
-        # 定义优化器和损失函数
-        optimizer = tf.keras.optimizers.Adam(learning_rate=0.0001)
+        # 优化器
+        optimizer = tf.keras.optimizers.Adam(learning_rate=1e-3)
+        # 损失函数 (Logits -> Sigmoid -> CrossEntropy)
+        # from_logits=True 表示网络输出没有经过 sigmoid/softmax
         loss_fn = tf.keras.losses.BinaryCrossentropy(from_logits=True)
 
-        # 创建指标跟踪器
-        train_char_acc = tf.keras.metrics.Mean()
-        train_image_acc = tf.keras.metrics.Mean()
-        val_char_acc = tf.keras.metrics.Mean()
-        val_image_acc = tf.keras.metrics.Mean()
+        print("开始训练...")
 
-        # 训练循环
-        best_acc = 0.0
         for epoch in range(1, self.cycle_stop + 1):
-            # 训练步骤
-            batch_x, batch_y = self.get_batch(size=self.train_batch_size)
-            with tf.GradientTape() as tape:
-                logits = self(batch_x, training=True)
-                loss = loss_fn(batch_y, logits)
+            # 获取训练 Batch
+            x_batch, y_batch = self.get_batch(self.train_batch_size, is_training=True)
 
-            grads = tape.gradient(loss, self.trainable_variables)
+            with tf.GradientTape() as tape:
+                # 前向传播
+                logits = self(x_batch, training=True)
+                loss_value = loss_fn(y_batch, logits)
+
+            # 反向传播
+            grads = tape.gradient(loss_value, self.trainable_variables)
             optimizer.apply_gradients(zip(grads, self.trainable_variables))
 
-            # 计算训练准确率
-            acc_char, acc_image = self.calculate_accuracy(logits, batch_y)
-            train_char_acc(acc_char)
-            train_image_acc(acc_image)
+            # 每 100 步打印一次，每 500 步保存一次
+            if epoch % 100 == 0:
+                # 计算训练集准确率
+                train_acc = self.calculate_acc(logits, y_batch)
 
-            # 验证步骤
-            if epoch % 10 == 0:
-                val_x, val_y = self.get_verify_batch(size=self.test_batch_size)
+                # 计算验证集准确率
+                val_x, val_y = self.get_batch(self.test_batch_size, is_training=False)
                 val_logits = self(val_x, training=False)
                 val_loss = loss_fn(val_y, val_logits)
+                val_acc = self.calculate_acc(val_logits, val_y)
 
-                val_acc_char, val_acc_image = self.calculate_accuracy(val_logits, val_y)
-                val_char_acc(val_acc_char)
-                val_image_acc(val_acc_image)
+                print(f"Step {epoch}: Train Loss: {loss_value:.4f}, Train Acc: {train_acc:.2%}, "
+                      f"Val Loss: {val_loss:.4f}, Val Acc: {val_acc:.2%}")
 
-                # 打印训练信息
-                print(f"\nEpoch {epoch}/{self.cycle_stop}")
-                print(
-                    f"[Train] loss: {loss:.4f} - char_acc: {train_char_acc.result():.4f} - image_acc: {train_image_acc.result():.4f}")
-                print(
-                    f"[Val]   loss: {val_loss:.4f} - char_acc: {val_char_acc.result():.4f} - image_acc: {val_image_acc.result():.4f}")
+                if val_acc >= self.acc_stop:
+                    print(f"达到目标准确率 {self.acc_stop}，停止训练。")
+                    self.save_model(epoch, val_acc)
+                    break
 
-                # 重置指标
-                train_char_acc.reset_state()
-                train_image_acc.reset_state()
-                val_char_acc.reset_state()
-                val_image_acc.reset_state()
-
-                # 保存最佳模型
-                if val_acc_image > best_acc:
-                    best_acc = val_acc_image
-                    self.save_weights(f"{self.model_save_dir}_epoch_{best_acc}.weights.h5")
-                    print(f"验证准确率提升至 {best_acc:.4f}, 模型已保存")
-
-                # 提前停止
-                if val_acc_image >= self.acc_stop:
-                    print(f"\n验证准确率达到 {self.acc_stop}, 停止训练")
-                    return
-
-            # 定期保存
             if epoch % self.cycle_save == 0:
-                self.save_weights(f"{self.model_save_dir}_epoch_{epoch}.weights.h5")
-                print(f"周期保存模型：{self.model_save_dir}_epoch_{epoch}")
+                self.save_model(epoch, val_acc if 'val_acc' in locals() else 0.0)
 
-    def calculate_accuracy(self, logits, labels):
-        """计算字符级和图片级准确率"""
-        # 转换形状 [batch, max_captcha*char_set_len] => [batch, max_captcha, char_set_len]
-        predict = tf.reshape(logits, [-1, self.max_captcha, self.char_set_len])
-        label = tf.reshape(labels, [-1, self.max_captcha, self.char_set_len])
+    def calculate_acc(self, logits, labels):
+        """计算图片准确率（4个字符全对才算对）"""
+        # Reshape 为 [batch, max_captcha, char_set_len]
+        logits = tf.reshape(logits, [-1, self.max_captcha, self.char_set_len])
+        labels = tf.reshape(labels, [-1, self.max_captcha, self.char_set_len])
 
-        # 计算字符级准确率
-        char_acc = tf.reduce_mean(tf.cast(tf.argmax(predict, -1) == tf.argmax(label, -1), tf.float32))
+        # 比较每个字符的索引
+        max_idx_p = tf.argmax(logits, axis=2)
+        max_idx_l = tf.argmax(labels, axis=2)
 
-        # 计算图片级准确率（需要所有字符正确）
-        image_acc = tf.reduce_mean(tf.cast(tf.reduce_all(
-            tf.argmax(predict, -1) == tf.argmax(label, -1), axis=1), tf.float32))
+        # 比较整行是否相等
+        correct = tf.reduce_all(tf.equal(max_idx_p, max_idx_l), axis=1)
+        return tf.reduce_mean(tf.cast(correct, tf.float32)).numpy()
 
-        return char_acc, image_acc
-
-    def recognize_captcha(self):
-        """验证码识别示例"""
-        # 随机选择测试图片
-        img_name = random.choice(self.train_images_list)
-        label, captcha_array = self.gen_captcha_text_image(self.train_img_path, img_name)
-
-        # 预处理图片
-        image = self.convert2gray(captcha_array)
-        image_input = image.flatten() / 255
-        image_input = np.expand_dims(image_input, axis=0)  # 添加batch维度
-
-        # 进行预测
-        logits = self.predict(image_input)
-        predict = tf.argmax(tf.reshape(logits, [-1, self.max_captcha, self.char_set_len]), -1)
-        predict_text = ''.join([self.char_set[i] for i in predict.numpy()[0]])
-
-        # 可视化结果
-        plt.figure(figsize=(8, 4))
-        plt.subplot(1, 2, 1)
-        plt.imshow(captcha_array)
-        plt.title(f"Original: {label}")
-        plt.axis('off')
-
-        plt.subplot(1, 2, 2)
-        plt.imshow(image, cmap='gray')
-        plt.title(f"Prediction: {predict_text}")
-        plt.axis('off')
-        plt.tight_layout()
-        plt.show()
+    def save_model(self, epoch, acc):
+        # 保存为 H5 格式的权重
+        filename = f"model_epoch_{epoch}_acc_{acc:.2f}.weights.h5"
+        path = os.path.join(self.model_save_dir, filename)
+        self.save_weights(path)
+        print(f"模型已保存: {path}")
 
 
 def main():
-    with open("conf/sample_config.json", "r") as f:
-        sample_conf = json.load(f)
-
-    # 配置参数
-    config = {
-        "train_img_path": sample_conf["train_image_dir"],
-        "verify_img_path": sample_conf["test_image_dir"],
-        "model_save_dir": sample_conf["model_save_dir"],
-        "cycle_stop": sample_conf["cycle_stop"],
-        "acc_stop": sample_conf["acc_stop"],
-        "cycle_save": sample_conf["cycle_save"],
-        "image_suffix": sample_conf['image_suffix'],
-        "train_batch_size": sample_conf['train_batch_size'],
-        "test_batch_size": sample_conf['test_batch_size'],
-        "char_set": json.load(open("tools/labels.json")) if sample_conf['use_labels_json_file']
-        else sample_conf["char_set"]
-    }
-
-    # GPU设置
-    if not sample_conf["enable_gpu"]:
-        tf.config.set_visible_devices([], 'GPU')
-
-    # 初始化训练器
-    trainer = TrainModel(**config)
-
-    # 加载已有模型（如果存在）
-    if os.path.exists(config["model_save_dir"]):
+    # 启用 GPU 显存按需分配，防止 OOM
+    gpus = tf.config.list_physical_devices('GPU')
+    if gpus:
         try:
-            trainer.load_weights(config["model_save_dir"])
-            print("成功加载已有模型")
-        except:
-            print("未找到有效模型，开始新训练")
+            for gpu in gpus:
+                tf.config.experimental.set_memory_growth(gpu, True)
+            print(f"已发现并配置 {len(gpus)} 个 GPU")
+        except RuntimeError as e:
+            print(e)
 
-    # 开始训练
-    trainer.train_cnn()
+    with open("conf/sample_config.json", "r", encoding="utf-8") as f:
+        config = json.load(f)
 
-    # 测试识别效果
-    trainer.recognize_captcha()
+    # 训练配置
+    tm = TrainModel(
+        train_img_path=config["train_image_dir"],
+        verify_img_path=config["test_image_dir"],
+        char_set=config["char_set"],
+        model_save_dir=config["model_save_dir"],
+        cycle_stop=config["cycle_stop"],
+        acc_stop=config["acc_stop"],
+        cycle_save=config["cycle_save"],
+        image_suffix=config["image_suffix"],
+        train_batch_size=config.get("train_batch_size", 64),
+        test_batch_size=config.get("test_batch_size", 100)
+    )
+
+    tm.train_cnn()
 
 
 if __name__ == '__main__':
